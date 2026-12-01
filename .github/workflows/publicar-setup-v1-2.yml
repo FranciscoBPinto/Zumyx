@@ -1,6 +1,9 @@
-name: Publicar Zumyx v1.2
+name: Publicar Zumyx v1.2.1
 
 on:
+  schedule:
+    - cron: "0,15,30,45 * * * *"
+      timezone: "Europe/Lisbon"
   workflow_dispatch:
 
 permissions:
@@ -13,17 +16,53 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: "v1.2.1"
+      RELEASE_DATE: "2026-12-07 01:00:00"
+      REQUIRED_ASSETS: "ZumyxSetup.exe"
+      MARK_LATEST: "true"
 
     steps:
-      - name: Publicar release
+      - name: Verificar e publicar release
+        shell: bash
         run: |
-          gh release edit v1.2 --draft=false --latest
+          set -euo pipefail
 
-      - name: Confirmar publicacao
-        run: |
-          STATUS=$(gh release view v1.2 --json isDraft --jq '.isDraft')
+          NOW=$(date +%s)
+          TARGET=$(TZ=Europe/Lisbon date -d "$RELEASE_DATE" +%s)
+
+          if [ "$NOW" -lt "$TARGET" ]; then
+            echo "Ainda nao chegou a data de publicacao."
+            exit 0
+          fi
+
+          DATA=$(gh release view "$RELEASE_TAG" --json isDraft,assets,isPrerelease)
+
+          for FILE in $REQUIRED_ASSETS; do
+            if ! jq -e --arg file "$FILE" \
+              'any(.assets[]; .name == $file and .size > 0)' \
+              <<< "$DATA" > /dev/null; then
+              echo "ERRO: Falta o ficheiro $FILE"
+              exit 1
+            fi
+          done
+
+          if [ "$(jq -r '.isPrerelease' <<< "$DATA")" != "false" ]; then
+            echo "ERRO: A release esta marcada como pre-release."
+            exit 1
+          fi
+
+          if [ "$(jq -r '.isDraft' <<< "$DATA")" = "false" ]; then
+            echo "A release ja esta publicada."
+            exit 0
+          fi
+
+          gh release edit "$RELEASE_TAG" --draft=false --latest="$MARK_LATEST"
+
+          STATUS=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')
+
           if [ "$STATUS" != "false" ]; then
             echo "ERRO: A release continua em Draft."
             exit 1
           fi
+
           echo "Release publicada com sucesso!"
