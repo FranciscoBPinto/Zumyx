@@ -1,48 +1,29 @@
 name: Publicar Zumyx v1.2
 
 on:
-  schedule:
-    - cron: "05 00 1 12 *"
-      timezone: "Europe/Lisbon"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  publicar-setup:
+  publish:
     runs-on: ubuntu-latest
 
-    steps:
-      - name: Verificar e publicar a release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
 
-          # Executar apenas na data pretendida
-          if [ "$(TZ=Europe/Lisbon date +%F)" != "2026-12-01" ]; then
-            echo "A data de publicação não corresponde à data atual."
+    steps:
+      - name: Publicar release
+        run: |
+          gh release edit v1.2 --draft=false --latest
+
+      - name: Confirmar publicacao
+        run: |
+          STATUS=$(gh release view v1.2 --json isDraft --jq '.isDraft')
+          if [ "$STATUS" != "false" ]; then
+            echo "ERRO: A release continua em Draft."
             exit 1
           fi
-
-          # Confirmar que a release ainda é Draft
-          estado=$(gh release view v1.2 \
-            --repo "$GITHUB_REPOSITORY" \
-            --json isDraft --jq '.isDraft')
-
-          if [ "$estado" != "true" ]; then
-            echo "A release já foi publicada ou não é Draft."
-            exit 0
-          fi
-
-          # Confirmar que o Setup está anexado
-          gh release view v1.2 \
-            --repo "$GITHUB_REPOSITORY" \
-            --json assets --jq '.assets[].name' \
-            | grep -Fxq "Zumyx_Setup.exe"
-
-          # Publicar a v1.2
-          gh release edit v1.2 \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft=false \
-            --latest
+          echo "Release publicada com sucesso!"
