@@ -1,0 +1,280 @@
+name: Publicar Zumyx v1.3
+
+# Workflow independente da v1.2.1. Horas UTC = Portugal continental em 31/12/2026.
+on:
+  schedule:
+    - cron: "0,15,30,45 1-6 31 12 *"
+    - cron: "17 7-23 31 12 *"
+    - cron: "17 */3 1 1 *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validar ficheiros sem publicar (recomendado)"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-Zumyx-v1-3
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validar assinatura e publicar na hora definida
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          RELEASE_KIND: "setup"
+          RELEASE_AT: "2026-12-31T01:00:00+00:00"
+          ZUMYX_PUBLIC_KEY_HEX: ${{ vars.ZUMYX_PUBLIC_KEY_HEX }}
+          PAYLOAD_READ_TOKEN: ${{ secrets.ZUMYX_PAYLOAD_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          # Verificador autónomo: não executa o Setup, não extrai o ZIP e não usa a chave privada.
+          import hashlib
+          import hmac
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          TAG = 'v1.3'
+          PREVIOUS = 'v1.2.1'
+          ASSETS = {
+              'setup': ('FranciscoBPinto/Zumyx', 'ZumyxSetup.exe', 512 * 1024**2),
+              'payload': ('FranciscoBPinto/ZumyxPayload', 'payload.zip', 64 * 1024**3),
+          }
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def gh(*args, token=None):
+              env = os.environ.copy()
+              env.pop('PAYLOAD_READ_TOKEN', None)
+              env.pop('GH_DEBUG', None)
+              if token is not None:
+                  env['GH_TOKEN'] = token
+              result = subprocess.run(['gh', *args], env=env, capture_output=True, text=True)
+              require(result.returncode == 0, 'GitHub CLI falhou: ' + ' '.join(args[:2]) + '. Verifica a release e as permissoes.')
+              return result.stdout
+
+
+          def api(path, *args, token=None):
+              return json.loads(gh('api', path, *args, token=token))
+
+
+          def read_release(repo, tag, token=None):
+              # gh release view resolve tambem as releases draft pelo nome da tag.
+              release_id = json.loads(gh('release', 'view', tag, '--repo', repo,
+                                         '--json', 'databaseId', '--jq', '.databaseId', token=token))
+              require(type(release_id) is int and release_id > 0, 'ID da release invalido.')
+              data = api(f'repos/{repo}/releases/{release_id}', token=token)
+              require(data.get('id') == release_id and data.get('tag_name') == tag,
+                      'A release nao corresponde a tag esperada.')
+              require(data.get('prerelease') is False, 'Pre-release nao autorizada.')
+              require(type(data.get('draft')) is bool, 'Estado da release invalido.')
+              return data
+
+
+          def asset_map(data, kind):
+              _, filename, limit = ASSETS[kind]
+              required = {filename: (1, limit), kind + '_manifest.json': (1, 4096),
+                          kind + '_manifest.sig': (64, 64)}
+              found = {}
+              for name, (minimum, maximum) in required.items():
+                  matches = [a for a in data.get('assets', []) if a.get('name') == name]
+                  require(len(matches) == 1, f'Ficheiro em falta ou duplicado: {name}')
+                  asset = matches[0]
+                  size = asset.get('size')
+                  require(asset.get('state') == 'uploaded' and type(size) is int and minimum <= size <= maximum,
+                          f'Ficheiro incompleto ou tamanho invalido: {name}')
+                  require(type(asset.get('id')) is int and asset['id'] > 0, 'ID de asset invalido.')
+                  found[name] = asset
+              return found
+
+
+          def snapshot(data, kind):
+              assets = asset_map(data, kind)
+              return (data['id'], data['tag_name'], data['draft'], data['prerelease'],
+                      tuple((name, tuple(a.get(k) for k in ('id', 'state', 'size', 'digest', 'updated_at')))
+                            for name, a in sorted(assets.items())))
+
+
+          def download(repo, folder, name, token=None):
+              gh('release', 'download', TAG, '--repo', repo, '--pattern', name,
+                 '--dir', str(folder), token=token)
+              path = folder / name
+              require(path.is_file() and not path.is_symlink(), f'Download em falta: {name}')
+              return path
+
+
+          def verify_manifest(folder, kind, public_hex):
+              repo, filename, limit = ASSETS[kind]
+              require(re.fullmatch(r'[0-9a-fA-F]{64}', public_hex) is not None,
+                      'Configura ZUMYX_PUBLIC_KEY_HEX com a chave publica oficial (64 caracteres hex).')
+              manifest = folder / (kind + '_manifest.json')
+              signature = folder / (kind + '_manifest.sig')
+              require(0 < manifest.stat().st_size <= 4096 and signature.stat().st_size == 64,
+                      'Manifesto ou assinatura com tamanho invalido.')
+              raw = manifest.read_bytes()
+              # SubjectPublicKeyInfo DER para uma chave Ed25519 raw de 32 bytes (RFC 8410).
+              key = folder / 'public_key.der'
+              key.write_bytes(bytes.fromhex('302a300506032b6570032100' + public_hex))
+              env = os.environ.copy()
+              for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'PAYLOAD_READ_TOKEN'):
+                  env.pop(name, None)
+              result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-keyform', 'DER',
+                                       '-inkey', str(key), '-rawin', '-in', str(manifest),
+                                       '-sigfile', str(signature)], env=env, capture_output=True)
+              require(result.returncode == 0, 'Assinatura Ed25519 invalida. Publicacao bloqueada.')
+              data = json.loads(raw)
+              require(isinstance(data, dict), 'Manifesto invalido.')
+              digest, size = data.get('sha256'), data.get('size')
+              require(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) is not None,
+                      'SHA-256 invalido no manifesto.')
+              require(type(size) is int and 0 < size <= limit, 'Tamanho invalido no manifesto.')
+              expected = dict(schema=1, app='Zumyx', kind=kind, repository=repo, tag=TAG,
+                              filename=filename, sha256=digest, size=size)
+              canonical = (json.dumps(expected, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n').encode('ascii')
+              require(raw == canonical, 'Manifesto assinado nao corresponde a versao/repo/ficheiro esperado.')
+              return digest, size
+
+
+          def hash_file(path, expected_size):
+              require(path.stat().st_size == expected_size, 'Tamanho do download nao corresponde ao manifesto.')
+              h = hashlib.sha256()
+              with path.open('rb') as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def verify_assets(data, kind, public_hex, *, token=None, remote_only=False):
+              repo, filename, _ = ASSETS[kind]
+              assets = asset_map(data, kind)
+              with tempfile.TemporaryDirectory(prefix='zumyx-release-') as tmp:
+                  folder = Path(tmp)
+                  for name in (kind + '_manifest.json', kind + '_manifest.sig'):
+                      p = download(repo, folder, name, token)
+                      require(p.stat().st_size == assets[name]['size'], 'Metadados alterados durante o download.')
+                  digest, size = verify_manifest(folder, kind, public_hex)
+                  asset = assets[filename]
+                  require(asset['size'] == size, 'Tamanho no GitHub nao corresponde ao manifesto.')
+                  github_digest = asset.get('digest')
+                  # O workflow publico nao precisa transferir o ZIP privado inteiro de novo.
+                  # Se o digest oficial estiver indisponivel, bloqueia em vez de aceitar sem verificacao.
+                  if remote_only or github_digest is not None:
+                      require(github_digest == 'sha256:' + digest, 'SHA-256 reportado pelo GitHub ausente ou diferente do manifesto.')
+                  if not remote_only:
+                      path = download(repo, folder, filename, token)
+                      require(hmac.compare_digest(hash_file(path, size), digest), 'SHA-256 real do ficheiro invalido.')
+                  require(snapshot(read_release(repo, TAG, token), kind) == snapshot(data, kind),
+                          'Release alterada durante a verificacao. Volta a executar.')
+              print(f'{kind}: assinatura Ed25519, versao, tamanho e SHA-256 confirmados' +
+                    (' (digest da API GitHub).' if remote_only else ' (ficheiro real).'), flush=True)
+
+
+          def require_previous(repo):
+              require(read_release(repo, PREVIOUS)['draft'] is False, 'A v1.2.1 ainda nao foi publicada neste repositorio.')
+
+
+          def require_latest_previous(repo):
+              latest = api(f'repos/{repo}/releases/latest')
+              require(latest.get('tag_name') == PREVIOUS and latest.get('draft') is False and latest.get('prerelease') is False,
+                      'A v1.2.1 nao e a release publica Latest. Nao sera substituida uma versao diferente.')
+
+
+          def now_utc():
+              return datetime.now(timezone.utc)
+
+
+          def main():
+              kind = os.environ['RELEASE_KIND']
+              repo, _, _ = ASSETS[kind]
+              require(os.environ.get('GITHUB_REPOSITORY', '').lower() == repo.lower(), 'Workflow no repositorio errado.')
+              branch = os.environ.get('DEFAULT_BRANCH', '')
+              require(branch and os.environ.get('GITHUB_REF') == 'refs/heads/' + branch,
+                      'Executa apenas na branch predefinida.')
+              event = os.environ['GITHUB_EVENT_NAME']
+              require(event in ('schedule', 'workflow_dispatch'), 'Evento nao autorizado.')
+              dry_run = event == 'workflow_dispatch' and os.environ.get('DRY_RUN') != 'false'
+              target = datetime.fromisoformat(os.environ['RELEASE_AT'])
+              cutoff = datetime.fromisoformat('2027-01-02T00:00:00+00:00')
+              now = now_utc()
+              if not dry_run and (now < target or (event == 'schedule' and now >= cutoff)):
+                  print('Fora da janela de publicacao. Nada foi alterado.')
+                  return
+              data = read_release(repo, TAG)
+              if not dry_run and data['draft'] is False:
+                  print('A v1.3 ja esta publicada. Nada foi alterado.')
+                  return
+              public_hex = os.environ.get('ZUMYX_PUBLIC_KEY_HEX', '').strip()
+              token = os.environ.get('PAYLOAD_READ_TOKEN', '')
+              if kind == 'setup':
+                  require(bool(token), 'Configura o Secret ZUMYX_PAYLOAD_READ_TOKEN no repositorio publico.')
+              if not dry_run:
+                  require_previous(repo)
+                  if kind == 'setup':
+                      require_latest_previous(repo)
+              private = None
+              if kind == 'setup' and not dry_run:
+                  private_repo = ASSETS['payload'][0]
+                  private = read_release(private_repo, TAG, token)
+                  require(private['draft'] is False, 'O payload privado v1.3 ainda nao esta publicado.')
+                  verify_assets(private, 'payload', public_hex, token=token, remote_only=True)
+              elif kind == 'setup':
+                  # Teste de acesso sem exigir que a release privada ja tenha sido publicada.
+                  private_repo = ASSETS['payload'][0]
+                  require(isinstance(api(f'repos/{private_repo}/releases?per_page=1', token=token), list),
+                          'Nao foi possivel consultar as releases privadas.')
+                  print('Acesso de leitura ao repositorio privado confirmado.')
+              verify_assets(data, kind, public_hex)
+              if dry_run:
+                  print('SIMULACAO OK: nenhuma release foi publicada.')
+                  return
+              # Ultima verificacao, sem modificar ficheiros ou releases anteriores.
+              require_previous(repo)
+              if kind == 'setup':
+                  require_latest_previous(repo)
+                  require(snapshot(read_release(ASSETS['payload'][0], TAG, token), 'payload') == snapshot(private, 'payload'),
+                          'O payload privado mudou desde a verificacao.')
+              require(snapshot(read_release(repo, TAG), kind) == snapshot(data, kind),
+                      'A release mudou desde a verificacao.')
+              require(now_utc() >= target, 'Ainda nao chegou a hora de publicacao.')
+              # PATCH pelo ID validado, nunca por latest. make_latest e um campo string na API.
+              published = api(f"repos/{repo}/releases/{data['id']}", '--method', 'PATCH',
+                              '-F', 'draft=false', '-f', 'make_latest=' + ('true' if kind == 'setup' else 'false'))
+              require(published.get('id') == data['id'] and published.get('tag_name') == TAG and
+                      published.get('draft') is False and published.get('prerelease') is False,
+                      'Nao foi possivel confirmar a publicacao. Consulta o GitHub antes de repetir.')
+              after = read_release(repo, TAG)
+              require(after['draft'] is False and after['id'] == data['id'], 'A publicacao nao foi confirmada.')
+              if kind == 'setup':
+                  require(api(f'repos/{repo}/releases/latest').get('tag_name') == TAG,
+                          'Release publicada, mas nao esta marcada como Latest. Verifica manualmente.')
+              print(f'Release {TAG} publicada com sucesso em {repo}.')
+
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                  print('ERRO: ' + str(exc), flush=True)
+                  raise SystemExit(1)
+          PYCODE
