@@ -1,6 +1,5 @@
 name: Publicar Zumyx v1.3
 
-# Workflow independente da v1.2.1. Horas UTC = Portugal continental em 31/12/2026.
 on:
   schedule:
     - cron: "0,15,30,45 1-6 31 12 *"
